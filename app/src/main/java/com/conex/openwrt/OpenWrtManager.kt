@@ -72,7 +72,14 @@ class OpenWrtManager {
             free 2>/dev/null | awk '/Mem:/ {if ($2>0) printf "%d", ($3/$2)*100; else print 0}'
             echo ""
             echo "===RULES==="
-            uci export firewall 2>/dev/null
+            uci -q get firewall.bloqueo_mac.name && echo "HAS_MAC_RULE=1" || echo "HAS_MAC_RULE=0"
+            uci -q get firewall.bloqueo_dns_mac.name && echo "HAS_DNS_RULE=1" || echo "HAS_DNS_RULE=0"
+            echo "MAC_LIST_START"
+            uci -q get firewall.bloqueo_mac.src_mac
+            echo "MAC_LIST_END"
+            echo "DNS_LIST_START"
+            uci -q get firewall.bloqueo_dns_mac.src_mac
+            echo "DNS_LIST_END"
             echo "===LEASES==="
             cat /tmp/dhcp.leases 2>/dev/null
             echo "===ARP==="
@@ -95,47 +102,22 @@ class OpenWrtManager {
         val loadStr = if (loadParts.size >= 3) "${loadParts[0]} ${loadParts[1]} ${loadParts[2]}" else "--"
         val ramPct = sections["MEM"]?.trim()?.toIntOrNull() ?: 0
 
-        // Parsear 'uci export firewall' para detectar reglas y MACs bloqueadas con precisión
+        val rulesBlock = sections["RULES"] ?: ""
+        val ruleMacFound = rulesBlock.contains("HAS_MAC_RULE=1")
+        val ruleDnsFound = rulesBlock.contains("HAS_DNS_RULE=1")
+
         val blockedMacs = mutableSetOf<String>()
-        var ruleMacFound = false
-        var ruleDnsFound = false
+        val macSection = extractBetween(rulesBlock, "MAC_LIST_START", "MAC_LIST_END")
+        val dnsSection = extractBetween(rulesBlock, "DNS_LIST_START", "DNS_LIST_END")
 
-        var currentRuleName = ""
-        var currentRuleMacs = mutableListOf<String>()
-
-        fun flushRule() {
-            if (currentRuleName.equals("Bloquear por MAC", ignoreCase = true)) {
-                ruleMacFound = true
-                blockedMacs.addAll(currentRuleMacs)
-            } else if (currentRuleName.equals("Bloquear DNS por MAC", ignoreCase = true)) {
-                ruleDnsFound = true
-                blockedMacs.addAll(currentRuleMacs)
-            }
-            currentRuleName = ""
-            currentRuleMacs = mutableListOf()
-        }
-
-        sections["RULES"]?.lines()?.forEach { rawLine ->
-            val line = rawLine.trim()
-            if (line.startsWith("config rule")) {
-                flushRule()
-            } else if (line.startsWith("option name ")) {
-                currentRuleName = line.removePrefix("option name ").trim().trim('\'', '"')
-            } else if (line.startsWith("list src_mac ")) {
-                val macVal = line.removePrefix("list src_mac ").trim().trim('\'', '"').uppercase()
-                if (macVal.isNotBlank()) currentRuleMacs.add(macVal)
-            } else if (line.startsWith("option src_mac ")) {
-                val macList = line.removePrefix("option src_mac ").trim().trim('\'', '"')
-                macList.split(" ", "\t").filter { it.isNotBlank() }.forEach {
-                    currentRuleMacs.add(it.uppercase())
-                }
-            }
-        }
-        flushRule()
+        "$macSection $dnsSection"
+            .split(Regex("\\s+"))
+            .map { it.trim().trim('\'', '"').uppercase() }
+            .filter { isValidMac(it) }
+            .forEach { blockedMacs.add(it) }
 
         val devicesMap = linkedMapOf<String, ClientDevice>()
 
-        // 1. Leases DHCP (/tmp/dhcp.leases): lease_time mac ip hostname client_id
         sections["LEASES"]?.lines()?.forEach { line ->
             val p = line.trim().split(Regex("\\s+"))
             if (p.size >= 3) {
@@ -154,7 +136,6 @@ class OpenWrtManager {
             }
         }
 
-        // 2. /proc/net/arp: IP address, HW type, Flags, HW address, Mask, Device
         sections["ARP"]?.lines()?.drop(1)?.forEach { line ->
             val p = line.trim().split(Regex("\\s+"))
             if (p.size >= 4) {
@@ -173,7 +154,6 @@ class OpenWrtManager {
             }
         }
 
-        // 3. ip neigh: <IP> dev <iface> lladdr <MAC> <STATE>
         sections["NEIGH"]?.lines()?.forEach { line ->
             val p = line.trim().split(Regex("\\s+"))
             val llIdx = p.indexOfFirst { it.equals("lladdr", ignoreCase = true) }
@@ -195,9 +175,8 @@ class OpenWrtManager {
             }
         }
 
-        // 4. MACs bloqueadas en firewall que no aparezcan en leases/ARP
         for (bMac in blockedMacs) {
-            if (!devicesMap.containsKey(bMac) && isValidMac(bMac)) {
+            if (!devicesMap.containsKey(bMac)) {
                 devicesMap[bMac] = ClientDevice(
                     mac = bMac,
                     ip = "Sin IP activa",
@@ -229,22 +208,38 @@ class OpenWrtManager {
     suspend fun setMacBlocked(config: RouterConfig, mac: String, block: Boolean): Result<Unit> =
         runCatching {
             val cleanMac = mac.trim().uppercase()
+            require(isValidMac(cleanMac)) { "MAC inválida: $cleanMac" }
             val mode = if (block) "BLOCK" else "UNBLOCK"
 
-            // Bucle POSIX puro con contador 'i=0; i=$((i+1))' (no requiere 'seq')
             val cmd = """
                 MAC="$cleanMac"
                 MODE="$mode"
-                i=0
-                while uci -q get firewall.@rule[${'$'}i] >/dev/null 2>&1; do
-                    NAME=$(uci -q get firewall.@rule[${'$'}i].name)
-                    if [ "${'$'}NAME" = "Bloquear por MAC" ] || [ "${'$'}NAME" = "Bloquear DNS por MAC" ]; then
-                        uci -q del_list firewall.@rule[${'$'}i].src_mac="${'$'}MAC"
-                        if [ "${'$'}MODE" = "BLOCK" ]; then
-                            uci add_list firewall.@rule[${'$'}i].src_mac="${'$'}MAC"
+                for sec in firewall.bloqueo_mac firewall.bloqueo_dns_mac; do
+                    uci -q get "${'$'}sec" >/dev/null 2>&1 || continue
+                    cur=$(uci -q get "${'$'}sec.src_mac" 2>/dev/null)
+                    updated=""
+                    for item in ${'$'}cur; do
+                        clean_item=$(echo "${'$'}item" | tr 'a-f' 'A-F' | tr -d "'\"")
+                        if [ -n "${'$'}clean_item" ] && [ "${'$'}clean_item" != "${'$'}MAC" ]; then
+                            if [ -z "${'$'}updated" ]; then
+                                updated="${'$'}clean_item"
+                            else
+                                updated="${'$'}updated ${'$'}clean_item"
+                            fi
+                        fi
+                    done
+                    if [ "${'$'}MODE" = "BLOCK" ]; then
+                        if [ -z "${'$'}updated" ]; then
+                            updated="${'$'}MAC"
+                        else
+                            updated="${'$'}updated ${'$'}MAC"
                         fi
                     fi
-                    i=$((i + 1))
+                    if [ -n "${'$'}updated" ]; then
+                        uci set "${'$'}sec.src_mac=${'$'}updated"
+                    else
+                        uci -q delete "${'$'}sec.src_mac"
+                    fi
                 done
                 uci commit firewall
                 /etc/init.d/firewall reload >/dev/null 2>&1 || fw4 reload >/dev/null 2>&1 || true
@@ -252,6 +247,14 @@ class OpenWrtManager {
 
             execCommand(config, cmd)
         }
+
+    private fun extractBetween(text: String, startMarker: String, endMarker: String): String {
+        val startIdx = text.indexOf(startMarker)
+        if (startIdx == -1) return ""
+        val afterStart = text.substring(startIdx + startMarker.length)
+        val endIdx = afterStart.indexOf(endMarker)
+        return if (endIdx == -1) afterStart else afterStart.substring(0, endIdx)
+    }
 
     private fun isValidMac(mac: String): Boolean =
         Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$").matches(mac.trim().uppercase())
