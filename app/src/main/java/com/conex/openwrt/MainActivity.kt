@@ -26,9 +26,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-// Paleta inspirada en tu captura CONEX
 val BgDark = Color(0xFF0A0E0D)
 val CardDark = Color(0xFF111715)
 val BorderSubtle = Color(0xFF1F2B27)
@@ -127,7 +127,6 @@ fun ConexApp() {
             .statusBarsPadding()
             .padding(horizontal = 16.dp)
     ) {
-        // TOP BAR estilo CONEX
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -153,7 +152,6 @@ fun ConexApp() {
             }
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Badge de latencia
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = CardDark,
@@ -168,7 +166,6 @@ fun ConexApp() {
                     )
                 }
 
-                // Badge reglas activas
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = AmberBadge.copy(alpha = 0.12f),
@@ -193,7 +190,6 @@ fun ConexApp() {
             }
         }
 
-        // Tarjetas de telemetría rápida
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -218,7 +214,6 @@ fun ConexApp() {
 
         Spacer(Modifier.height(12.dp))
 
-        // Buscador + Botón MAC Manual
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -295,12 +290,10 @@ fun ConexApp() {
                                 val targetState = !client.isBlocked
                                 val result = manager.setMacBlocked(config, client.mac, targetState)
                                 result.onSuccess {
-    clients = clients.map {
-        if (it.mac == client.mac) it.copy(isBlocked = targetState) else it
-    }
-    kotlinx.coroutines.delay(700)
-    refreshData()
-}
+                                    clients = clients.map {
+                                        if (it.mac == client.mac) it.copy(isBlocked = targetState) else it
+                                    }
+                                    delay(700)
                                     refreshData()
                                 }.onFailure { err ->
                                     statusBanner = "Error aplicando regla: ${err.localizedMessage}"
@@ -314,7 +307,6 @@ fun ConexApp() {
         }
     }
 
-    // Diálogo Configuración SSH
     if (showSettings) {
         SshConfigDialog(
             initial = config,
@@ -333,7 +325,6 @@ fun ConexApp() {
         )
     }
 
-    // Diálogo Bloquear MAC Manual
     if (showAddMacDialog) {
         AddManualMacDialog(
             onDismiss = { showAddMacDialog = false },
@@ -342,6 +333,7 @@ fun ConexApp() {
                 scope.launch {
                     busyMac = manualMac
                     manager.setMacBlocked(config, manualMac, true).onSuccess {
+                        delay(700)
                         refreshData()
                     }.onFailure {
                         statusBanner = "Error bloqueando MAC: ${it.localizedMessage}"
