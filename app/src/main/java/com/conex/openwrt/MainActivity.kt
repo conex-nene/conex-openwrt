@@ -295,10 +295,12 @@ fun ConexApp() {
                                 val targetState = !client.isBlocked
                                 val result = manager.setMacBlocked(config, client.mac, targetState)
                                 result.onSuccess {
-                                    // Actualización optimista instantánea + recarga real
-                                    clients = clients.map {
-                                        if (it.mac == client.mac) it.copy(isBlocked = targetState) else it
-                                    }
+    clients = clients.map {
+        if (it.mac == client.mac) it.copy(isBlocked = targetState) else it
+    }
+    kotlinx.coroutines.delay(700)
+    refreshData()
+}
                                     refreshData()
                                 }.onFailure { err ->
                                     statusBanner = "Error aplicando regla: ${err.localizedMessage}"
